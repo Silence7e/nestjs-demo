@@ -123,12 +123,13 @@ import { User } from '../users/entities/user.entity';
 
         // MySQL configuration
         if (dbType === 'mysql') {
+          const password = configService.get<string>('DB_PASSWORD');
           return {
             type: 'mysql',
             host: configService.get<string>('DB_HOST') || 'localhost',
             port: parseInt(configService.get<string>('DB_PORT') || '3306', 10),
             username: configService.get<string>('DB_USERNAME') || 'root',
-            password: configService.get<string>('DB_PASSWORD') || 'password',
+            password: password !== undefined ? password : '',
             database: configService.get<string>('DB_DATABASE') || 'nestjs_demo',
             entities: [User],
             synchronize: nodeEnv !== 'production',
