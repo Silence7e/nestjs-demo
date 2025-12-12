@@ -3,10 +3,10 @@ import { Request, Response, NextFunction } from 'express';
 
 /**
  * 日志中间件
- * 
+ *
  * 中间件在路由处理器之前执行
  * 可以用于记录请求信息、修改请求/响应对象等
- * 
+ *
  * 使用方式：在 app.module.ts 中配置
  */
 @Injectable()
@@ -25,4 +25,3 @@ export class LoggerMiddleware implements NestMiddleware {
     next();
   }
 }
-

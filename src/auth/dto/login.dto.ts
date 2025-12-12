@@ -18,4 +18,3 @@ export class LoginDto {
   @IsString({ message: '密码必须是字符串' })
   password: string;
 }
-

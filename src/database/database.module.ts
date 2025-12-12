@@ -1,7 +1,10 @@
-import { Module, OnModuleInit } from '@nestjs/common';
+import { Module, OnModuleInit, Optional } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule, TypeOrmModuleOptions } from '@nestjs/typeorm';
+import { MongooseModule, MongooseModuleOptions } from '@nestjs/mongoose';
 import { DataSource } from 'typeorm';
+import { Connection } from 'mongoose';
+import { InjectConnection } from '@nestjs/mongoose';
 import { User } from '../users/entities/user.entity';
 
 /**
@@ -9,6 +12,31 @@ import { User } from '../users/entities/user.entity';
  *
  * 将数据库配置独立出来，符合单一职责原则
  * 便于维护和测试
+ *
+ * 🔄 数据库切换机制：
+ *
+ * 通过环境变量 DB_TYPE 控制使用哪个数据库：
+ * - better-sqlite3: 使用 TypeORM + SQLite（默认）
+ * - mysql: 使用 TypeORM + MySQL
+ * - mongodb: 使用 Mongoose + MongoDB
+ *
+ * 切换方式：
+ * 1. 修改 .env 文件中的 DB_TYPE 值
+ * 2. 重启应用即可切换数据库
+ *
+ * ⚠️ 重要提示：
+ * - 当前实现：TypeORM 和 Mongoose 都会初始化，但只有配置的数据库会真正连接
+ * - 当 DB_TYPE=mongodb 时：
+ *   - Mongoose 会连接到 MongoDB
+ *   - TypeORM 会使用内存数据库（不实际使用）
+ *   - UsersService 仍然使用 TypeORM Repository（需要迁移到 Mongoose 才能完全使用 MongoDB）
+ * - 当 DB_TYPE=better-sqlite3 或 mysql 时：
+ *   - TypeORM 会连接到相应的数据库
+ *   - Mongoose 会使用虚拟连接（不实际连接）
+ * - 如需完全切换到 MongoDB，需要：
+ *   1. 创建 Mongoose Schema（替代 TypeORM Entity）
+ *   2. 更新 UsersService 使用 Mongoose 模型
+ *   3. 更新 UsersModule 使用 MongooseModule.forFeature()
  *
  * ConfigService 的值来源（按优先级从高到低）：
  * 1. 系统环境变量 (process.env) - 最高优先级
@@ -29,85 +57,44 @@ import { User } from '../users/entities/user.entity';
  *    ↓
  * 4. DatabaseModule 的 @Module({ imports: [...] }) 被执行
  *    ↓
- * 5. TypeOrmModule.forRootAsync({ ... }) 被调用 ⭐ 这里就是执行的地方！
+ * 5. 根据 DB_TYPE 配置，初始化相应的数据库模块：
+ *    - 如果 DB_TYPE !== 'mongodb': 初始化 TypeOrmModule
+ *    - 如果 DB_TYPE === 'mongodb': 初始化 MongooseModule
  *    ↓
- * 6. NestJS 执行以下步骤：
- *    a. 初始化 imports 中的 ConfigModule（如果还没初始化）
- *    b. 创建 ConfigService 实例
- *    c. 调用 useFactory 函数，传入 ConfigService 实例
- *    d. useFactory 返回 TypeOrmModuleOptions 配置对象
- *    e. TypeOrmModule 接收配置对象，内部调用 TypeORM 的 DataSource.create()
- *    f. TypeORM 根据配置对象（type, host, database 等）建立数据库连接
- *    g. TypeOrmModule 将 DataSource 注册为 provider，供依赖注入使用
+ * 6. 数据库连接建立成功
  *    ↓
- * 7. DatabaseModule 初始化完成
- *    ↓
- * 8. onModuleInit() 生命周期钩子被调用（连接已建立）
+ * 7. onModuleInit() 生命周期钩子被调用（连接已建立）
  *
  * 📍 关键点：
- * - 执行位置：TypeOrmModule.forRootAsync() 在 DatabaseModule 初始化时自动执行
+ * - 执行位置：forRootAsync() 在 DatabaseModule 初始化时自动执行
  * - 不需要手动调用，NestJS 的依赖注入系统会自动处理
  * - useFactory 函数会在模块初始化时被调用一次
- *
- * @Module 装饰器用于定义模块
- * - imports: 导入 TypeOrmModule，当模块初始化时会执行 forRootAsync
+ * - 未使用的 ORM 会使用虚拟配置，不会真正连接数据库
  */
 @Module({
   imports: [
-    // TypeOrmModule 是 NestJS 官方提供的 TypeORM 集成模块
-    // 作用：将 TypeORM（数据库 ORM）集成到 NestJS 应用中
-    //
-    // TypeOrmModule 的主要功能：
-    // 1. 管理数据库连接（通过 forRoot/forRootAsync）
-    // 2. 注册实体和 Repository（通过 forFeature）
-    // 3. 提供依赖注入支持（可以在服务中注入 Repository）
-    //
-    // forRootAsync() 方法：
-    // - 作用：建立全局数据库连接（整个应用共享一个连接）
-    // - 位置：通常在根模块或专门的数据库模块中使用
-    // - 时机：应用启动时执行一次，建立数据库连接
-    // - 配置：通过 useFactory 动态创建配置对象
-    //
-    // 与 forFeature() 的区别：
-    // - forRootAsync(): 建立数据库连接，配置全局设置
-    // - forFeature(): 注册特定实体，使 Repository 可以在服务中注入
-    //
-    // 使用 forRootAsync 异步配置，可以注入 ConfigService
+    // TypeORM configuration for SQL databases (SQLite, MySQL)
+    // 当 DB_TYPE !== 'mongodb' 时，使用 TypeORM
     TypeOrmModule.forRootAsync({
-      // imports: 导入模块，使模块中的 providers 可用
-      // 这里导入 ConfigModule，使得 ConfigService 可以被注入
       imports: [ConfigModule],
-
-      // useFactory: 工厂函数，用于动态创建配置对象
-      //
-      // 作用：
-      // 1. 允许在运行时动态创建配置（而不是静态配置）
-      // 2. 可以注入其他服务（如 ConfigService）来获取配置值
-      // 3. 支持异步操作（可以返回 Promise）
-      // 4. 可以根据不同条件返回不同的配置
-      //
-      // 与其他配置方式的区别：
-      // - useValue: 直接使用静态值（不能注入依赖）
-      // - useClass: 使用类来创建配置（需要实现接口）
-      // - useFactory: 使用函数来创建配置（最灵活，可以注入依赖）
-      //
-      // ⚡ 连接建立流程：
-      // 1. useFactory 函数被调用，返回 TypeOrmModuleOptions 配置对象
-      // 2. NestJS 的 TypeOrmModule 接收这个配置对象
-      // 3. TypeOrmModule 内部调用 TypeORM 的 DataSource.create() 方法
-      // 4. TypeORM 根据配置对象（type, host, port, database 等）建立数据库连接
-      // 5. 连接建立后，TypeOrmModule 将 DataSource 注册为 provider
-      // 6. 可以在应用中通过依赖注入使用 DataSource（如 constructor(private dataSource: DataSource)）
-      //
-      // 📍 关键点：
-      // - useFactory 返回的配置对象会被 TypeORM 使用（不是 NestJS 直接使用）
-      // - 连接建立是由 TypeORM 完成的，但由 NestJS 的 TypeOrmModule 自动触发
-      // - 整个过程是自动的，不需要手动调用连接方法
-      //
-      // 参数 configService 会通过 inject 数组注入
       useFactory: (configService: ConfigService): TypeOrmModuleOptions => {
         const dbType = configService.get<string>('DB_TYPE') || 'better-sqlite3';
         const nodeEnv = configService.get<string>('NODE_ENV') || 'development';
+
+        // If MongoDB is selected, use a minimal config with entities
+        // This allows TypeOrmModule.forFeature() to work, but won't actually use the connection
+        // The entities are included so that Repository can be created, but the database is in-memory
+        if (dbType === 'mongodb') {
+          return {
+            type: 'better-sqlite3',
+            database: ':memory:',
+            entities: [User], // Include User entity so Repository can be created
+            synchronize: false, // Don't sync schema
+            logging: false, // Don't log queries
+            autoLoadEntities: false, // Don't auto-load entities
+            // This connection won't be used for actual operations when using MongoDB
+          } as TypeOrmModuleOptions;
+        }
 
         // SQLite configuration (default)
         if (dbType === 'better-sqlite3') {
@@ -118,6 +105,7 @@ import { User } from '../users/entities/user.entity';
             entities: [User],
             synchronize: nodeEnv !== 'production',
             logging: nodeEnv === 'development',
+            autoLoadEntities: true,
           } as TypeOrmModuleOptions;
         }
 
@@ -134,6 +122,7 @@ import { User } from '../users/entities/user.entity';
             entities: [User],
             synchronize: nodeEnv !== 'production',
             logging: nodeEnv === 'development',
+            autoLoadEntities: true,
           } as TypeOrmModuleOptions;
         }
 
@@ -144,32 +133,121 @@ import { User } from '../users/entities/user.entity';
           entities: [User],
           synchronize: nodeEnv !== 'production',
           logging: nodeEnv === 'development',
+          autoLoadEntities: true,
         } as TypeOrmModuleOptions;
       },
+      inject: [ConfigService],
+    }),
+    // Mongoose configuration for MongoDB
+    // 当 DB_TYPE === 'mongodb' 时，使用 Mongoose
+    MongooseModule.forRootAsync({
+      imports: [ConfigModule],
+      useFactory: (configService: ConfigService): MongooseModuleOptions => {
+        const dbType = configService.get<string>('DB_TYPE') || 'better-sqlite3';
 
-      // inject: 指定要注入到 useFactory 函数中的依赖项
-      // 数组中的顺序对应 useFactory 函数参数的顺序
-      // 这里注入 ConfigService，所以 useFactory 的第一个参数就是 ConfigService 实例
+        // If not MongoDB, use a dummy URI that won't actually connect
+        // This prevents Mongoose from initializing when using TypeORM
+        if (dbType !== 'mongodb') {
+          return {
+            uri: 'mongodb://127.0.0.1:27017/__dummy__',
+            // Connection options to prevent actual connection
+            bufferCommands: false,
+            // Don't auto-connect
+            autoIndex: false,
+            // Set a very short connection timeout so it fails fast if it tries to connect
+            serverSelectionTimeoutMS: 100,
+            socketTimeoutMS: 100,
+            connectTimeoutMS: 100,
+          };
+        }
+
+        // MongoDB configuration (only used when DB_TYPE === 'mongodb')
+        const host = configService.get<string>('DB_HOST') || 'localhost';
+        const port = configService.get<string>('DB_PORT') || '27017';
+        const database =
+          configService.get<string>('DB_DATABASE') || 'nestjs_demo';
+        const username = configService.get<string>('DB_USERNAME');
+        const password = configService.get<string>('DB_PASSWORD');
+
+        // Build connection URI
+        let uri: string;
+        if (username && password) {
+          // With authentication
+          uri = `mongodb://${username}:${password}@${host}:${port}/${database}?authSource=admin`;
+        } else {
+          // Without authentication (default for local development)
+          uri = `mongodb://${host}:${port}/${database}`;
+        }
+
+        return {
+          uri,
+          // Additional MongoDB options
+          retryWrites: true,
+          w: 'majority',
+        };
+      },
       inject: [ConfigService],
     }),
   ],
 })
 export class DatabaseModule implements OnModuleInit {
-  constructor(private dataSource: DataSource) {}
+  constructor(
+    @Optional()
+    @InjectConnection()
+    private mongooseConnection: Connection | null,
+    @Optional() private dataSource: DataSource | null,
+    private configService: ConfigService,
+  ) {}
 
   /**
    * 模块初始化时的生命周期钩子
    * 当数据库连接建立成功后，这个方法会被调用
    * 这里可以验证连接状态或执行初始化操作
+   *
+   * 🔄 切换数据库说明：
+   * 1. 修改 .env 文件中的 DB_TYPE 值（better-sqlite3 / mysql / mongodb）
+   * 2. 重启应用
+   * 3. 系统会根据 DB_TYPE 自动选择相应的数据库连接
    */
-  onModuleInit() {
-    // 验证数据库连接是否成功建立
-    if (this.dataSource.isInitialized) {
-      console.log('✅ Database connection established successfully');
-      console.log(`📊 Database: ${this.dataSource.options.database}`);
-      console.log(`🔌 Database type: ${this.dataSource.options.type}`);
+  async onModuleInit() {
+    const dbType =
+      this.configService.get<string>('DB_TYPE') || 'better-sqlite3';
+
+    console.log(`\n🔧 Database Type: ${dbType.toUpperCase()}\n`);
+
+    if (dbType === 'mongodb') {
+      // MongoDB connection check
+      if (this.mongooseConnection && this.mongooseConnection.readyState === 1) {
+        console.log('✅ MongoDB connection established successfully');
+        console.log(`📊 Database: ${this.mongooseConnection.db?.databaseName}`);
+        console.log(`🔌 Database type: mongodb`);
+        console.log(
+          `💡 Using Mongoose ORM (TypeORM is not active for MongoDB mode)`,
+        );
+      } else {
+        console.error('❌ MongoDB connection failed');
+        console.log(
+          '💡 Make sure MongoDB is running: brew services start mongodb-community',
+        );
+      }
     } else {
-      console.error('❌ Database connection failed');
+      // TypeORM connection check (for SQL databases)
+      if (this.dataSource && this.dataSource.isInitialized) {
+        console.log('✅ TypeORM connection established successfully');
+        console.log(`📊 Database: ${this.dataSource.options.database}`);
+        console.log(`🔌 Database type: ${this.dataSource.options.type}`);
+        console.log(
+          `💡 Using TypeORM (Mongoose is not active for SQL database mode)`,
+        );
+      } else {
+        console.error('❌ TypeORM connection failed');
+        if (dbType === 'mysql') {
+          console.log(
+            '💡 Make sure MySQL is running and credentials are correct',
+          );
+        }
+      }
     }
+    console.log('');
   }
 }

@@ -5,7 +5,7 @@
 ## 📚 项目特性
 
 - ✅ **模块化架构** - 清晰的模块划分，便于维护和扩展
-- ✅ **TypeORM 集成** - 数据库 ORM，默认使用 SQLite（无需安装），也支持 MySQL
+- ✅ **多数据库支持** - 支持 SQLite（默认）、MySQL 和 MongoDB
 - ✅ **JWT 认证** - 完整的用户认证和授权系统
 - ✅ **数据验证** - 使用 class-validator 进行请求数据验证
 - ✅ **异常处理** - 统一的异常过滤器
@@ -63,27 +63,51 @@ cp .env.example .env
 
 **默认使用 SQLite（无需安装数据库）**，`.env` 文件已经配置好了，可以直接使用。
 
-如果需要使用 MySQL，请编辑 `.env` 文件：
+### 数据库配置选项
+
+#### 1. SQLite（默认，无需安装）
 
 ```env
-# 使用 MySQL（需要先安装 MySQL）
+DB_TYPE=better-sqlite3
+DB_DATABASE=database.sqlite
+```
+
+#### 2. MySQL
+
+```env
 DB_TYPE=mysql
 DB_HOST=localhost
 DB_PORT=3306
 DB_USERNAME=root
 DB_PASSWORD=your_password
 DB_DATABASE=nestjs_demo
-
-# 使用 SQLite（默认，无需安装）
-# DB_TYPE=better-sqlite3
-# DB_DATABASE=database.sqlite
-
-JWT_SECRET=your-secret-key-change-in-production
-JWT_EXPIRES_IN=7d
-
-PORT=3000
-NODE_ENV=development
 ```
+
+#### 3. MongoDB
+
+首先确保 MongoDB 已安装并运行：
+
+```bash
+# macOS (使用 Homebrew)
+brew services start mongodb/brew/mongodb-community
+
+# 验证 MongoDB 是否运行
+mongosh --eval "db.version()"
+```
+
+然后在 `.env` 文件中配置：
+
+```env
+DB_TYPE=mongodb
+DB_HOST=localhost
+DB_PORT=27017
+DB_DATABASE=nestjs_demo
+# 本地开发通常不需要用户名和密码
+# DB_USERNAME=
+# DB_PASSWORD=
+```
+
+**注意**：MongoDB 使用 Mongoose，而 SQLite/MySQL 使用 TypeORM。切换数据库类型时，需要相应调整实体定义（MongoDB 使用 Schema，TypeORM 使用 Entity）。
 
 ### 3. 启动应用
 

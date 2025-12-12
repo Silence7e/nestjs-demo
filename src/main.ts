@@ -19,11 +19,16 @@ async function bootstrap() {
   // whitelist: true - 自动移除 DTO 中未定义的属性
   // forbidNonWhitelisted: true - 如果请求包含未定义的属性，返回错误
   // transform: true - 自动将请求数据转换为 DTO 实例
+  // transformOptions.enableImplicitConversion: true - 启用隐式类型转换
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,
       forbidNonWhitelisted: true,
       transform: true,
+      transformOptions: {
+        enableImplicitConversion: true, // 启用隐式类型转换
+        exposeDefaultValues: true, // 暴露默认值
+      },
     }),
   );
 

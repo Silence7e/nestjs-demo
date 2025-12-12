@@ -2,127 +2,204 @@ import {
   Injectable,
   ConflictException,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
+import { ConfigService } from '@nestjs/config';
+import { plainToInstance } from 'class-transformer';
 import * as bcrypt from 'bcrypt';
 import { User } from './entities/user.entity';
+import { User as UserMongo, UserDocument } from './schemas/user.schema';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { UserResponseDto } from './dto/user-response.dto';
 
 /**
  * 用户服务类
  *
  * 负责处理用户相关的业务逻辑
  * 包括用户的增删改查操作
+ *
+ * 🔄 支持多数据库：
+ * - TypeORM (SQLite/MySQL): 使用 Repository<User>
+ * - Mongoose (MongoDB): 使用 Model<UserDocument>
+ *
+ * 根据 DB_TYPE 环境变量自动选择使用的数据库
  */
 @Injectable()
 export class UsersService {
-  /**
-   * 构造函数注入 User 实体的 Repository
-   * Repository 提供了数据库操作方法（如 find, save, delete 等）
-   *
-   * ⚡ 依赖注入机制详解：
-   *
-   * @InjectRepository(User) 装饰器的作用：
-   * 1. 告诉 NestJS 需要注入 Repository<User> 类型的依赖
-   * 2. NestJS 会在依赖注入容器中查找对应的提供者
-   * 3. 提供者是由 TypeOrmModule.forFeature([User]) 自动创建的
-   *
-   * 查找流程：
-   * 1. @InjectRepository(User) 内部调用 getRepositoryToken(User)
-   * 2. 生成一个唯一的 token（通常是字符串，如 "UserRepository"）
-   * 3. NestJS 在 UsersModule 的 providers 中查找这个 token
-   * 4. 找到由 TypeOrmModule.forFeature([User]) 自动注册的 Repository<User> 提供者
-   * 5. 创建或返回已存在的 Repository<User> 实例
-   * 6. 注入到构造函数参数中
-   *
-   * 为什么不需要手动在 providers 中声明？
-   * - TypeOrmModule.forFeature([User]) 已经自动创建并注册了 Repository<User> 提供者
-   * - 提供者标识符为 getRepositoryToken(User)
-   * - @InjectRepository(User) 会自动使用这个 token 来查找提供者
-   *
-   * 等价的手动注册方式（不推荐，仅用于理解）：
-   * ```typescript
-   * providers: [
-   *   {
-   *     provide: getRepositoryToken(User),
-   *     useFactory: (dataSource: DataSource) => dataSource.getRepository(User),
-   *     inject: [DataSource],
-   *   },
-   * ]
-   * ```
-   * 但 TypeOrmModule.forFeature() 已经帮我们做了这些工作！
-   */
+  private readonly dbType: string;
+  private readonly useMongoDB: boolean;
+
   constructor(
+    @Optional()
     @InjectRepository(User)
-    private readonly userRepository: Repository<User>,
-  ) {}
+    private readonly userRepository: Repository<User> | null,
+    @Optional()
+    @InjectModel(UserMongo.name)
+    private readonly userModel: Model<UserDocument> | null,
+    private readonly configService: ConfigService,
+  ) {
+    this.dbType = this.configService.get<string>('DB_TYPE') || 'better-sqlite3';
+    this.useMongoDB = this.dbType === 'mongodb';
+
+    if (this.useMongoDB && !this.userModel) {
+      throw new Error(
+        'MongoDB mode requires Mongoose Model. Make sure MongooseModule.forFeature([User]) is imported in UsersModule.',
+      );
+    }
+    if (!this.useMongoDB && !this.userRepository) {
+      throw new Error(
+        'TypeORM mode requires Repository. Make sure TypeOrmModule.forFeature([User]) is imported in UsersModule.',
+      );
+    }
+  }
 
   /**
    * 创建新用户
    * @param createUserDto 创建用户的数据传输对象
-   * @returns 创建的用户实体（不包含密码）
+   * @returns 创建的用户响应 DTO（不包含密码，Date 已转换为时间戳）
    */
-  async create(createUserDto: CreateUserDto): Promise<Omit<User, 'password'>> {
-    // 检查用户名是否已存在
-    const existingUser = await this.userRepository.findOne({
-      where: [
-        { username: createUserDto.username },
-        { email: createUserDto.email },
-      ],
-    });
+  async create(createUserDto: CreateUserDto): Promise<UserResponseDto> {
+    if (this.useMongoDB) {
+      // MongoDB implementation
+      const existingUser = await this.userModel!.findOne({
+        $or: [
+          { username: createUserDto.username },
+          { email: createUserDto.email },
+        ],
+      });
 
-    if (existingUser) {
-      throw new ConflictException('用户名或邮箱已存在');
+      if (existingUser) {
+        throw new ConflictException('用户名或邮箱已存在');
+      }
+
+      const hashedPassword = await bcrypt.hash(createUserDto.password, 10);
+      const user = new this.userModel!({
+        ...createUserDto,
+        password: hashedPassword,
+      });
+      const savedUser = await user.save();
+
+      // Convert to plain object and remove password
+      const userObj = savedUser.toObject();
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      const { password, _id, ...rest } = userObj;
+      const userData = {
+        id: _id.toString(),
+        ...rest,
+      };
+      // 使用 plainToInstance 转换为 DTO，@Transform 装饰器会自动转换 Date 为时间戳
+      return plainToInstance(UserResponseDto, userData, {
+        excludeExtraneousValues: false,
+      });
+    } else {
+      // TypeORM implementation
+      const existingUser = await this.userRepository!.findOne({
+        where: [
+          { username: createUserDto.username },
+          { email: createUserDto.email },
+        ],
+      });
+
+      if (existingUser) {
+        throw new ConflictException('用户名或邮箱已存在');
+      }
+
+      const hashedPassword = await bcrypt.hash(createUserDto.password, 10);
+      const user = this.userRepository!.create({
+        ...createUserDto,
+        password: hashedPassword,
+      });
+      const savedUser = await this.userRepository!.save(user);
+
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      const { password, ...result } = savedUser;
+      // 使用 plainToInstance 转换为 DTO，@Transform 装饰器会自动转换 Date 为时间戳
+      return plainToInstance(UserResponseDto, result, {
+        excludeExtraneousValues: false,
+      });
     }
-
-    // 使用 bcrypt 加密密码
-    // saltRounds: 10 表示加密强度，值越大越安全但越慢
-    const hashedPassword = await bcrypt.hash(createUserDto.password, 10);
-
-    // 创建新用户实体
-    const user = this.userRepository.create({
-      ...createUserDto,
-      password: hashedPassword,
-    });
-
-    // 保存到数据库
-    const savedUser = await this.userRepository.save(user);
-
-    // 返回用户信息（排除密码字段）
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { password, ...result } = savedUser;
-    return result;
   }
 
   /**
    * 查找所有用户
-   * @returns 用户列表（不包含密码）
+   * @returns 用户响应 DTO 列表（不包含密码，Date 已转换为时间戳）
    */
-  async findAll(): Promise<Omit<User, 'password'>[]> {
-    const users = await this.userRepository.find({
-      select: ['id', 'username', 'email', 'createdAt', 'updatedAt'],
-    });
-    return users;
+  async findAll(): Promise<UserResponseDto[]> {
+    if (this.useMongoDB) {
+      // MongoDB implementation
+      const users = await this.userModel!.find(
+        {},
+        'username email createdAt updatedAt',
+      ).lean();
+      return users.map((user) => {
+        const { _id, ...rest } = user;
+        const userData = {
+          id: _id.toString(),
+          ...rest,
+        };
+        // 使用 plainToInstance 转换为 DTO
+        return plainToInstance(UserResponseDto, userData, {
+          excludeExtraneousValues: false,
+        });
+      });
+    } else {
+      // TypeORM implementation
+      const users = await this.userRepository!.find({
+        select: ['id', 'username', 'email', 'createdAt', 'updatedAt'],
+      });
+      // 使用 plainToInstance 转换为 DTO
+      return plainToInstance(UserResponseDto, users, {
+        excludeExtraneousValues: false,
+      });
+    }
   }
 
   /**
    * 根据 ID 查找用户
-   * @param id 用户 ID
-   * @returns 用户实体（不包含密码）
+   * @param id 用户 ID (number for TypeORM, string for MongoDB)
+   * @returns 用户响应 DTO（不包含密码，Date 已转换为时间戳）
    */
-  async findOne(id: number): Promise<Omit<User, 'password'>> {
-    const user = await this.userRepository.findOne({
-      where: { id },
-      select: ['id', 'username', 'email', 'createdAt', 'updatedAt'],
-    });
+  async findOne(id: number | string): Promise<UserResponseDto> {
+    if (this.useMongoDB) {
+      // MongoDB implementation
+      const user = await this.userModel!.findById(id)
+        .select('username email createdAt updatedAt')
+        .lean();
 
-    if (!user) {
-      throw new NotFoundException(`ID 为 ${id} 的用户不存在`);
+      if (!user) {
+        throw new NotFoundException(`ID 为 ${id} 的用户不存在`);
+      }
+
+      const { _id, ...rest } = user;
+      const userData = {
+        id: _id.toString(),
+        ...rest,
+      };
+      // 使用 plainToInstance 转换为 DTO
+      return plainToInstance(UserResponseDto, userData, {
+        excludeExtraneousValues: false,
+      });
+    } else {
+      // TypeORM implementation
+      const user = await this.userRepository!.findOne({
+        where: { id: id as number },
+        select: ['id', 'username', 'email', 'createdAt', 'updatedAt'],
+      });
+
+      if (!user) {
+        throw new NotFoundException(`ID 为 ${id} 的用户不存在`);
+      }
+
+      // 使用 plainToInstance 转换为 DTO
+      return plainToInstance(UserResponseDto, user, {
+        excludeExtraneousValues: false,
+      });
     }
-
-    return user;
   }
 
   /**
@@ -131,56 +208,119 @@ export class UsersService {
    * @returns 用户实体（包含密码）
    */
   async findByUsername(username: string): Promise<User | null> {
-    return await this.userRepository.findOne({
-      where: { username },
-      select: ['id', 'username', 'email', 'password', 'createdAt', 'updatedAt'], // 显式选择 password 字段
-    });
+    if (this.useMongoDB) {
+      // MongoDB implementation
+      const user = await this.userModel!.findOne({ username })
+        .select('username email password createdAt updatedAt')
+        .lean();
+
+      if (!user) {
+        return null;
+      }
+
+      const { _id, ...rest } = user;
+      return { id: _id.toString(), ...rest } as unknown as User;
+    } else {
+      // TypeORM implementation
+      return await this.userRepository!.findOne({
+        where: { username },
+        select: [
+          'id',
+          'username',
+          'email',
+          'password',
+          'createdAt',
+          'updatedAt',
+        ],
+      });
+    }
   }
 
   /**
    * 更新用户信息
-   * @param id 用户 ID
+   * @param id 用户 ID (number for TypeORM, string for MongoDB)
    * @param updateUserDto 更新用户的数据传输对象
-   * @returns 更新后的用户实体（不包含密码）
+   * @returns 更新后的用户响应 DTO（不包含密码，Date 已转换为时间戳）
    */
   async update(
-    id: number,
+    id: number | string,
     updateUserDto: UpdateUserDto,
-  ): Promise<Omit<User, 'password'>> {
-    const user = await this.userRepository.findOne({ where: { id } });
+  ): Promise<UserResponseDto> {
+    if (this.useMongoDB) {
+      // MongoDB implementation
+      if (updateUserDto.password) {
+        updateUserDto.password = await bcrypt.hash(updateUserDto.password, 10);
+      }
 
-    if (!user) {
-      throw new NotFoundException(`ID 为 ${id} 的用户不存在`);
+      const user = await this.userModel!.findByIdAndUpdate(
+        id,
+        { $set: updateUserDto },
+        { new: true, runValidators: true },
+      ).select('username email createdAt updatedAt');
+
+      if (!user) {
+        throw new NotFoundException(`ID 为 ${id} 的用户不存在`);
+      }
+
+      const userObj = user.toObject();
+      const { _id, ...rest } = userObj;
+      const userData = {
+        id: _id.toString(),
+        ...rest,
+      };
+      // 使用 plainToInstance 转换为 DTO
+      return plainToInstance(UserResponseDto, userData, {
+        excludeExtraneousValues: false,
+      });
+    } else {
+      // TypeORM implementation
+      const user = await this.userRepository!.findOne({
+        where: { id: id as number },
+      });
+
+      if (!user) {
+        throw new NotFoundException(`ID 为 ${id} 的用户不存在`);
+      }
+
+      if (updateUserDto.password) {
+        updateUserDto.password = await bcrypt.hash(updateUserDto.password, 10);
+      }
+
+      Object.assign(user, updateUserDto);
+      const updatedUser = await this.userRepository!.save(user);
+
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      const { password, ...result } = updatedUser;
+      // 使用 plainToInstance 转换为 DTO
+      return plainToInstance(UserResponseDto, result, {
+        excludeExtraneousValues: false,
+      });
     }
-
-    // 如果更新密码，需要加密
-    if (updateUserDto.password) {
-      updateUserDto.password = await bcrypt.hash(updateUserDto.password, 10);
-    }
-
-    // 合并更新数据
-    Object.assign(user, updateUserDto);
-
-    // 保存更新
-    const updatedUser = await this.userRepository.save(user);
-
-    // 返回更新后的用户（排除密码）
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { password, ...result } = updatedUser;
-    return result;
   }
 
   /**
    * 删除用户
-   * @param id 用户 ID
+   * @param id 用户 ID (number for TypeORM, string for MongoDB)
    */
-  async remove(id: number): Promise<void> {
-    const user = await this.userRepository.findOne({ where: { id } });
+  async remove(id: number | string): Promise<void> {
+    if (this.useMongoDB) {
+      // MongoDB implementation
+      const user = await this.userModel!.findByIdAndDelete(id);
 
-    if (!user) {
-      throw new NotFoundException(`ID 为 ${id} 的用户不存在`);
+      if (!user) {
+        throw new NotFoundException(`ID 为 ${id} 的用户不存在`);
+      }
+    } else {
+      // TypeORM implementation
+      const user = await this.userRepository!.findOne({
+        where: { id: id as number },
+      });
+
+      if (!user) {
+        throw new NotFoundException(`ID 为 ${id} 的用户不存在`);
+      }
+
+      await this.userRepository!.remove(user);
     }
-
-    await this.userRepository.remove(user);
   }
 }

@@ -5,7 +5,7 @@ import { ConfigService } from '@nestjs/config';
 
 /**
  * JWT 认证策略
- * 
+ *
  * 用于验证 JWT token 的有效性
  * 当用户登录后，后续请求会携带 JWT token，此策略负责验证 token
  */
@@ -27,10 +27,10 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
   /**
    * 验证 JWT payload（token 中携带的数据）
-   * 
+   *
    * 这个方法会在 token 验证成功后自动调用
    * payload 是 token 中解码后的数据（通常包含用户 ID、用户名等）
-   * 
+   *
    * @param payload JWT payload
    * @returns 用户信息，会被附加到 request.user
    */
@@ -43,4 +43,3 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     };
   }
 }
-
